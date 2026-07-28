@@ -22,10 +22,12 @@ import random
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from concurrent import futures
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -436,6 +438,488 @@ def extract_photos(db_path, verbose=True):
     return out, total, len(rows)
 
 
+# ---------------------------------------------------------------- exif
+
+# A deliberately small EXIF reader. Enough to answer "where and when", nothing
+# more, so the project keeps its no-dependencies promise on every platform.
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".jpe", ".heic", ".heif", ".tif", ".tiff",
+              ".dng", ".png", ".webp", ".avif"}
+_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8,
+              11: 4, 12: 8}
+GPS_IFD_TAG = 0x8825
+EXIF_IFD_TAG = 0x8769
+
+
+class _Tiff:
+    """Minimal TIFF/EXIF directory reader over an in-memory buffer."""
+
+    def __init__(self, buf):
+        self.b = buf
+        if len(buf) < 8:
+            raise ValueError("short TIFF header")
+        bo = buf[:2]
+        if bo == b"II":
+            self.e = "<"
+        elif bo == b"MM":
+            self.e = ">"
+        else:
+            raise ValueError("bad byte order")
+        if struct.unpack(self.e + "H", buf[2:4])[0] != 42:
+            raise ValueError("bad magic")
+        self.ifd0 = struct.unpack(self.e + "I", buf[4:8])[0]
+
+    def entries(self, off):
+        """{tag: (type, count, value_offset_or_inline)} for one IFD."""
+        b, e = self.b, self.e
+        if off <= 0 or off + 2 > len(b):
+            return {}
+        n = struct.unpack(e + "H", b[off:off + 2])[0]
+        if n > 4096:                       # implausible; treat as corrupt
+            return {}
+        out = {}
+        for i in range(n):
+            p = off + 2 + i * 12
+            if p + 12 > len(b):
+                break
+            tag, typ, cnt = struct.unpack(e + "HHI", b[p:p + 8])
+            out[tag] = (typ, cnt, p + 8)
+        return out
+
+    def value(self, ent):
+        typ, cnt, vp = ent
+        b, e = self.b, self.e
+        size = _TYPE_SIZE.get(typ, 0) * cnt
+        if size == 0 or cnt > 100000:
+            return None
+        if size > 4:
+            off = struct.unpack(e + "I", b[vp:vp + 4])[0]
+            if off + size > len(b):
+                return None
+            raw = b[off:off + size]
+        else:
+            raw = b[vp:vp + size]
+        if typ == 2:                                   # ASCII
+            return raw.split(b"\0", 1)[0].decode("ascii", "replace")
+        if typ in (1, 6, 7):
+            return list(raw)
+        fmt = {3: "H", 4: "I", 8: "h", 9: "i", 11: "f", 12: "d"}.get(typ)
+        if fmt:
+            return list(struct.unpack(e + fmt * cnt, raw))
+        if typ in (5, 10):                             # (S)RATIONAL
+            f = "II" if typ == 5 else "ii"
+            nums = struct.unpack(e + f * cnt, raw)
+            return [(nums[i], nums[i + 1]) for i in range(0, len(nums), 2)]
+        return None
+
+    def get(self, ifd_off, tag):
+        ents = self.entries(ifd_off)
+        return self.value(ents[tag]) if tag in ents else None
+
+    def sub_ifd(self, tag):
+        v = self.get(self.ifd0, tag)
+        return v[0] if isinstance(v, list) and v else None
+
+
+def _dms(vals, ref):
+    """[(d,d),(m,m),(s,s)] + 'N'/'S'/'E'/'W' -> signed degrees."""
+    if not vals or len(vals) < 3:
+        return None
+    parts = []
+    for num, den in vals[:3]:
+        if den == 0:
+            return None
+        parts.append(num / den)
+    deg = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0
+    if ref and ref.upper().startswith(("S", "W")):
+        deg = -deg
+    return deg
+
+
+def _parse_exif_tiff(buf):
+    """-> (lat, lon, ts_utc, tz_offset) or None."""
+    t = _Tiff(buf)
+    gps_off = t.sub_ifd(GPS_IFD_TAG)
+    if not gps_off:
+        return None
+    g = t.entries(gps_off)
+
+    def gv(tag):
+        return t.value(g[tag]) if tag in g else None
+
+    lat = _dms(gv(0x0002), gv(0x0001) or "")
+    lon = _dms(gv(0x0004), gv(0x0003) or "")
+    if lat is None or lon is None:
+        return None
+    if not (-85 <= lat <= 85) or not (-180 <= lon <= 180):
+        return None
+    if lat == 0 and lon == 0:
+        return None
+
+    # Local wall-clock time, preferred over anything else for day bucketing.
+    exif_off = t.sub_ifd(EXIF_IFD_TAG)
+    local_str = None
+    tz_str = None
+    if exif_off:
+        ex = t.entries(exif_off)
+        for tag in (0x9003, 0x9004):                   # DateTimeOriginal, Digitized
+            if tag in ex:
+                local_str = t.value(ex[tag])
+                if local_str:
+                    break
+        for tag in (0x9011, 0x9010):                   # OffsetTimeOriginal, OffsetTime
+            if tag in ex:
+                tz_str = t.value(ex[tag])
+                if tz_str:
+                    break
+    if not local_str:
+        local_str = t.get(t.ifd0, 0x0132)              # DateTime
+
+    local_dt = None
+    if local_str:
+        s = local_str.strip().replace("-", ":", 2)
+        try:
+            local_dt = datetime.strptime(s[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            local_dt = None
+
+    # GPS timestamps are UTC, which lets us derive the true offset.
+    gps_utc = None
+    ds, ts = gv(0x001D), gv(0x0007)
+    if ds and ts and len(ts) >= 3:
+        try:
+            hh, mm, ss = (v[0] / v[1] if v[1] else 0 for v in ts[:3])
+            d = datetime.strptime(ds.strip()[:10], "%Y:%m:%d")
+            gps_utc = d.replace(tzinfo=timezone.utc).timestamp() + \
+                hh * 3600 + mm * 60 + ss
+        except (ValueError, ZeroDivisionError):
+            gps_utc = None
+
+    off = None
+    if tz_str and len(tz_str) >= 6 and tz_str[0] in "+-":
+        try:
+            sign = -1 if tz_str[0] == "-" else 1
+            off = sign * (int(tz_str[1:3]) * 3600 + int(tz_str[4:6]) * 60)
+        except ValueError:
+            off = None
+    if off is None and local_dt is not None and gps_utc is not None:
+        naive = local_dt.replace(tzinfo=timezone.utc).timestamp()
+        off = int(round((naive - gps_utc) / 900.0)) * 900
+        if abs(off) > 50400:
+            off = None
+    if off is None:
+        off = int(round(lon / 15.0)) * 3600            # last resort: longitude
+
+    if local_dt is not None:
+        ts_utc = local_dt.replace(tzinfo=timezone.utc).timestamp() - off
+    elif gps_utc is not None:
+        ts_utc = gps_utc
+    else:
+        return None                                    # undateable; skip it
+    return lat, lon, ts_utc, off
+
+
+def _exif_from_jpeg(f):
+    f.seek(2)
+    for _ in range(64):
+        if f.read(1) != b"\xff":
+            return None                                # desynchronised
+        m = f.read(1)
+        while m == b"\xff":                            # 0xFF fill bytes are legal
+            m = f.read(1)
+        if not m:
+            return None
+        marker = m[0]
+        if marker in (0xD8, 0xD9, 0xDA):               # SOI / EOI / start of scan
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:   # standalone, no length
+            continue
+        raw = f.read(2)
+        if len(raw) < 2:
+            return None
+        size = struct.unpack(">H", raw)[0]
+        if size < 2:
+            return None
+        payload = f.read(size - 2)
+        if marker == 0xE1 and payload[:6] == b"Exif\0\0":
+            return payload[6:]
+        if len(payload) < size - 2:
+            return None
+    return None
+
+
+def _exif_from_png(f):
+    f.seek(8)
+    for _ in range(64):
+        head = f.read(8)
+        if len(head) < 8:
+            return None
+        size = struct.unpack(">I", head[:4])[0]
+        ctype = head[4:8]
+        if ctype == b"eXIf":
+            return f.read(size)
+        if ctype == b"IDAT":
+            return None
+        f.seek(size + 4, 1)                            # payload + CRC
+    return None
+
+
+def _exif_from_webp(f):
+    f.seek(12)
+    for _ in range(64):
+        head = f.read(8)
+        if len(head) < 8:
+            return None
+        ctype, size = head[:4], struct.unpack("<I", head[4:8])[0]
+        if ctype == b"EXIF":
+            blob = f.read(size)
+            return blob[6:] if blob[:6] == b"Exif\0\0" else blob
+        f.seek(size + (size & 1), 1)
+    return None
+
+
+def _iso_boxes(f, end, depth=0):
+    """Yield (type, payload_start, payload_end) for ISO-BMFF boxes."""
+    while f.tell() + 8 <= end and depth < 6:
+        start = f.tell()
+        head = f.read(8)
+        if len(head) < 8:
+            return
+        size = struct.unpack(">I", head[:4])[0]
+        btype = head[4:8]
+        body = start + 8
+        if size == 1:
+            ext = f.read(8)
+            if len(ext) < 8:
+                return
+            size = struct.unpack(">Q", ext)[0]
+            body = start + 16
+        elif size == 0:
+            size = end - start
+        if size < 8:
+            return
+        stop = min(start + size, end)
+        yield btype, body, stop
+        f.seek(stop)
+
+
+def _exif_from_heic(f, fsize):
+    """Locate the 'Exif' item through meta/iinf + iloc, then read it."""
+    f.seek(0)
+    meta = None
+    for btype, body, stop in _iso_boxes(f, fsize):
+        if btype == b"meta":
+            meta = (body + 4, stop)                    # skip version/flags
+            break
+    if not meta:
+        return None
+    exif_item, iloc = None, None
+    f.seek(meta[0])
+    for btype, body, stop in _iso_boxes(f, meta[1], depth=1):
+        if btype == b"iinf":
+            exif_item = _heic_exif_item(f, body, stop)
+        elif btype == b"iloc":
+            iloc = (body, stop)
+    if exif_item is None or iloc is None:
+        return None
+    loc = _heic_iloc(f, iloc[0], iloc[1], exif_item)
+    if not loc:
+        return None
+    off, length = loc
+    if off + length > fsize or length <= 4:
+        return None
+    f.seek(off)
+    skip = struct.unpack(">I", f.read(4))[0]
+    f.seek(off + 4 + skip)
+    blob = f.read(max(0, length - 4 - skip))
+    return blob[6:] if blob[:6] == b"Exif\0\0" else blob
+
+
+def _heic_exif_item(f, body, stop):
+    f.seek(body)
+    ver = f.read(4)
+    if len(ver) < 4:
+        return None
+    version = ver[0]
+    cnt_size = 4 if version >= 1 else 2
+    raw = f.read(cnt_size)
+    if len(raw) < cnt_size:
+        return None
+    for btype, ibody, istop in _iso_boxes(f, stop, depth=2):
+        if btype != b"infe":
+            continue
+        f.seek(ibody)
+        head = f.read(4)
+        if len(head) < 4:
+            continue
+        iver = head[0]
+        if iver < 2:
+            continue
+        idw = 2 if iver == 2 else 4
+        raw = f.read(idw + 2 + 4)
+        if len(raw) < idw + 6:
+            continue
+        item_id = int.from_bytes(raw[:idw], "big")
+        if raw[idw + 2:idw + 6] == b"Exif":
+            return item_id
+    return None
+
+
+def _heic_iloc(f, body, stop, want_id):
+    f.seek(body)
+    head = f.read(4)
+    if len(head) < 4:
+        return None
+    version = head[0]
+    b = f.read(max(0, stop - f.tell()))
+    if len(b) < 2:
+        return None
+    offset_size, length_size = b[0] >> 4, b[0] & 15
+    base_size, index_size = b[1] >> 4, (b[1] & 15) if version in (1, 2) else 0
+    p = 2
+    if version < 2:
+        if p + 2 > len(b):
+            return None
+        count = int.from_bytes(b[p:p + 2], "big"); p += 2
+        id_size = 2
+    else:
+        if p + 4 > len(b):
+            return None
+        count = int.from_bytes(b[p:p + 4], "big"); p += 4
+        id_size = 4
+    for _ in range(min(count, 4096)):
+        if p + id_size > len(b):
+            return None
+        item_id = int.from_bytes(b[p:p + id_size], "big"); p += id_size
+        if version in (1, 2):
+            p += 2                                     # construction method
+        p += 2                                         # data reference index
+        if p + base_size + 2 > len(b):
+            return None
+        base = int.from_bytes(b[p:p + base_size], "big") if base_size else 0
+        p += base_size
+        ext_count = int.from_bytes(b[p:p + 2], "big"); p += 2
+        for _e in range(min(ext_count, 256)):
+            p += index_size
+            if p + offset_size + length_size > len(b):
+                return None
+            off = int.from_bytes(b[p:p + offset_size], "big") if offset_size else 0
+            p += offset_size
+            ln = int.from_bytes(b[p:p + length_size], "big") if length_size else 0
+            p += length_size
+            if item_id == want_id:
+                return base + off, ln
+    return None
+
+
+def read_photo_location(path):
+    """-> (ts_utc, tz_offset, lat, lon) or None. Never raises."""
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        with open(path, "rb") as f:
+            sig = f.read(12)
+            f.seek(0)
+            blob = None
+            if sig[:2] == b"\xff\xd8":
+                blob = _exif_from_jpeg(f)
+            elif sig[:8] == b"\x89PNG\r\n\x1a\n":
+                blob = _exif_from_png(f)
+            elif sig[:4] == b"RIFF" and sig[8:12] == b"WEBP":
+                blob = _exif_from_webp(f)
+            elif sig[4:8] == b"ftyp":
+                blob = _exif_from_heic(f, os.path.getsize(path))
+            elif sig[:2] in (b"II", b"MM"):
+                f.seek(0)
+                blob = f.read(min(os.path.getsize(path), 8 << 20))
+            if not blob:
+                return None
+            got = _parse_exif_tiff(blob)
+    except (OSError, ValueError, struct.error, IndexError, KeyError,
+            OverflowError, ZeroDivisionError):
+        return None
+    if not got:
+        return None
+    lat, lon, ts, off = got
+    return (ts, off, lat, lon)
+
+
+def extract_dir(root, verbose=True):
+    """Walk a directory of photos and read GPS out of their EXIF."""
+    root = os.path.expanduser(root)
+    if not os.path.isdir(root):
+        die("Not a directory:\n  {}".format(root))
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            if os.path.splitext(name)[1].lower() in IMAGE_EXTS:
+                files.append(os.path.join(dirpath, name))
+    if not files:
+        die("No images found under\n  {}\n\nLooked for: {}"
+            .format(root, " ".join(sorted(IMAGE_EXTS))))
+    if verbose:
+        print("      {} image files; reading EXIF ...".format(len(files)),
+              flush=True)
+
+    pts = []
+    done = 0
+    with futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for got in pool.map(read_photo_location, files, chunksize=32):
+            done += 1
+            if got:
+                pts.append(got)
+            if verbose and done % 2000 == 0:
+                print("      {}/{} ...".format(done, len(files)), flush=True)
+    pts.sort(key=lambda p: p[0])
+    return pts, len(files), len(pts)
+
+
+def extract_takeout(root, verbose=True):
+    """Google Photos Takeout: each photo ships a .json sidecar that already
+    carries the coordinates and capture time, so no image parsing is needed."""
+    root = os.path.expanduser(root)
+    if not os.path.isdir(root):
+        die("Not a directory:\n  {}".format(root))
+    sidecars = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            if name.endswith(".json"):
+                sidecars.append(os.path.join(dirpath, name))
+    if not sidecars:
+        die("No Takeout .json sidecars found under\n  {}\n\n"
+            "Point --takeout at the folder Google Photos exported, the one\n"
+            "containing 'Takeout/Google Photos/...'.".format(root))
+    if verbose:
+        print("      {} sidecar files ...".format(len(sidecars)), flush=True)
+
+    pts, total = [], 0
+    for path in sidecars:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        taken = meta.get("photoTakenTime") or meta.get("creationTime") or {}
+        if not isinstance(taken, dict):
+            continue
+        total += 1
+        geo = meta.get("geoData") or meta.get("geoDataExif") or {}
+        try:
+            ts = float(taken.get("timestamp"))
+            lat = float(geo.get("latitude"))
+            lon = float(geo.get("longitude"))
+        except (TypeError, ValueError):
+            continue
+        if (lat == 0 and lon == 0) or not (-85 <= lat <= 85) or not (-180 <= lon <= 180):
+            continue
+        pts.append((ts, int(round(lon / 15.0)) * 3600, lat, lon))
+    pts.sort(key=lambda p: p[0])
+    return pts, total, len(pts)
+
+
 # ---------------------------------------------------------------- demo data
 
 def demo_points():
@@ -829,9 +1313,15 @@ def json_for_script(obj):
 def main():
     ap = argparse.ArgumentParser(
         description="Build a self-contained travel-history page from your photo library.")
-    ap.add_argument("--demo", action="store_true",
-                    help="use built-in synthetic data instead of your library")
-    ap.add_argument("--db", default=DEFAULT_DB, help="path to Photos.sqlite")
+    src = ap.add_mutually_exclusive_group()
+    src.add_argument("--demo", action="store_true",
+                     help="use built-in synthetic data instead of real photos")
+    src.add_argument("--dir", metavar="PATH",
+                     help="read EXIF from a folder of photos (any platform)")
+    src.add_argument("--takeout", metavar="PATH",
+                     help="read a Google Photos Takeout export (any platform)")
+    ap.add_argument("--db", default=DEFAULT_DB,
+                    help="path to macOS Photos.sqlite (the default source)")
     ap.add_argument("--out", default="", help="output HTML path")
     ap.add_argument("--lang", choices=sorted(I18N), default="zh", help="UI language")
     ap.add_argument("--resident-days", type=int, default=45,
@@ -854,16 +1344,28 @@ def main():
     ci = CityIndex(lang=args.lang)
     cn = load_countries()
 
+    suffix, default_name = "", "trajectory.html"
     if args.demo:
         print("[3/4] synthesising demo data ...", flush=True)
         points, total, gps = demo_points()
-        default_name = "demo_trajectory.html"
-        suffix = " · DEMO"
+        default_name, suffix = "demo_trajectory.html", " · DEMO"
+    elif args.dir:
+        print("[3/4] scanning {} ...".format(args.dir), flush=True)
+        points, total, gps = extract_dir(args.dir)
+    elif args.takeout:
+        print("[3/4] reading Takeout export ...", flush=True)
+        points, total, gps = extract_takeout(args.takeout)
     else:
+        if sys.platform != "darwin":
+            die("Reading the Photos library only works on macOS.\n\n"
+                "On this platform, point the tool at your photos directly:\n"
+                "  python3 build_trajectory.py --dir ~/Pictures\n"
+                "  python3 build_trajectory.py --takeout ~/Downloads/Takeout")
         print("[3/4] reading photo metadata ...", flush=True)
         points, total, gps = extract_photos(os.path.expanduser(args.db))
-        default_name = "trajectory.html"
-        suffix = ""
+
+    if not points:
+        die("No geotagged photos found — nothing to map.")
 
     data = analyze(points, ci, cn, lang=args.lang,
                    resident_min_days=args.resident_days, away_km=args.away_km,

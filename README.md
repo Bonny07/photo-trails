@@ -18,17 +18,41 @@ in Lisbon, then Berlin.)*
 ```bash
 git clone https://github.com/Bonny07/photo-trails.git
 cd photo-trails
-./fetch-assets.sh                      # basemap, place names, fonts (~20 MB, once)
+./fetch-assets.sh                   # basemap, place names, fonts (~20 MB, once)
 
-python3 build_trajectory.py --demo     # try it on synthetic data first
+python3 build_trajectory.py --demo  # try it on synthetic data first
 open out/demo_trajectory.html
-
-python3 build_trajectory.py            # your own library -> out/trajectory.html
 ```
 
-Requires **macOS** and **Python 3.8+** with no third-party packages. If macOS
-denies access to the library, grant your terminal Full Disk Access in
-System Settings → Privacy & Security.
+Then point it at your own photos. Pick whichever source you have:
+
+```bash
+python3 build_trajectory.py                          # macOS Photos library
+python3 build_trajectory.py --dir ~/Pictures         # any folder of photos
+python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos export
+```
+
+**Python 3.8+, no third-party packages, any OS.** `--dir` and `--takeout` work
+everywhere; reading the Photos library needs macOS. If macOS denies access to
+the library, grant your terminal Full Disk Access in System Settings →
+Privacy & Security.
+
+### Reading photos directly
+
+`--dir` walks a folder recursively and reads GPS straight out of the files with
+a small EXIF reader built into this project — no Pillow, no exiftool. It handles
+**JPEG, HEIC/HEIF, TIFF/DNG, PNG and WebP**.
+
+Capture time matters as much as position, since everything is bucketed by *local*
+day. The reader resolves the timezone in three steps, in order of trustworthiness:
+
+1. `OffsetTimeOriginal`, if the camera wrote one;
+2. otherwise the difference between the local timestamp and the GPS clock, which
+   is always UTC, rounded to the nearest 15 minutes;
+3. otherwise an estimate from the longitude.
+
+`--takeout` skips all of that: Google's `.json` sidecars already carry
+coordinates and a UTC timestamp.
 
 ## What it shows
 
@@ -76,9 +100,11 @@ Photo GPS is messy, so the analysis pushes back rather than drawing whatever it'
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--demo` | off | Use built-in synthetic data instead of your library |
+| `--demo` | off | Use built-in synthetic data instead of real photos |
+| `--dir` | — | Read EXIF from a folder of photos (any platform) |
+| `--takeout` | — | Read a Google Photos Takeout export (any platform) |
 | `--lang` | `zh` | UI language: `zh` or `en` (also picks the place-name script) |
-| `--db` | Photos default | Path to `Photos.sqlite` |
+| `--db` | Photos default | Path to `Photos.sqlite` (the default source, macOS) |
 | `--out` | `out/…` | Output path |
 | `--resident-days` | `45` | Days at a place before it counts as a home base |
 | `--away-km` | `60` | Distance from home that counts as travelling |
@@ -89,11 +115,11 @@ Photo GPS is messy, so the analysis pushes back rather than drawing whatever it'
 
 This is the whole point of the project, so it is worth being precise:
 
-- The library is **never modified**. It is copied first — on APFS via a
-  copy-on-write clone, which is instant and costs no extra disk — and the copy is
-  read, then deleted. That also means a running Photos.app can't hand you a
-  half-written result.
-- Only metadata is read: latitude, longitude, timestamp, timezone. No image data,
+- **Nothing you point it at is modified.** The Photos library is copied first —
+  on APFS via a copy-on-write clone, which is instant and costs no extra disk —
+  and the copy is read, then deleted, so a running Photos.app can't hand you a
+  half-written result. `--dir` opens files read-only and reads only their headers.
+- Only metadata is read: latitude, longitude, timestamp, timezone. No pixels,
   no filenames, no faces, no albums.
 - The output page is **entirely offline**. Fonts and basemap are inlined as
   data URIs; the CSP blocks `fetch`, XHR, WebSocket, and remote images. Verified
@@ -104,28 +130,35 @@ This is the whole point of the project, so it is worth being precise:
 
 ## Limitations
 
-- **macOS only.** It reads Apple's `Photos.sqlite` schema. Contributions adding
-  an EXIF-directory or Google Takeout importer would be welcome.
 - **Discrete sampling, not a track.** Days you didn't photograph are blank. The
   density of the map reflects your camera habits as much as your movements.
-- Only photos with location data appear. Screenshots, scans and images stripped
-  of EXIF are counted in the total but can't be placed.
-- Schema differences across macOS releases are handled by probing for columns and
-  degrading gracefully, but a very old library may still need a fix — please open
-  an issue with your macOS version if the build refuses.
+- Only photos with location data appear. Screenshots, downloads and anything
+  re-saved by a messaging app have usually had their EXIF stripped; they are
+  counted in the total but cannot be placed. In one real 54k-photo library, 69%
+  of photos were locatable — nearly all of them camera-shot HEIC.
+- **Video is not read.** Only still images.
+- Reading the Photos library is macOS-only; `--dir` and `--takeout` are not.
+  Photos schema differences across macOS releases are handled by probing for
+  columns, but a very old library may still need a fix — please open an issue
+  with your macOS version if the build refuses.
 
 ## Development
 
 ```bash
 make demo      # build the synthetic page
 make en        # build the English demo
-make check     # smoke test: placeholders, CSP, no remote URLs, injection safety
+make test      # EXIF reader unit tests (no downloads needed)
+make check     # the above, plus placeholders, CSP, no remote URLs, injection safety
 make clean     # remove generated pages
 ```
 
 `build_trajectory.py` does extraction and analysis; `template.html` is the entire
 front end and is injected with a single JSON payload at build time. There is no
 bundler and no dependency to install.
+
+The EXIF tests synthesise their sample files byte by byte rather than committing
+binaries, so the expected coordinates are readable in the test source. CI runs
+them on Linux across Python 3.8 and 3.12.
 
 ## Credits and licence
 

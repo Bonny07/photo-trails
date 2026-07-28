@@ -15,16 +15,37 @@
 ```bash
 git clone https://github.com/Bonny07/photo-trails.git
 cd photo-trails
-./fetch-assets.sh                      # 底图、地名、字体（约 20 MB，只需一次）
+./fetch-assets.sh                   # 底图、地名、字体（约 20 MB，只需一次）
 
-python3 build_trajectory.py --demo     # 先用合成数据试试
+python3 build_trajectory.py --demo  # 先用合成数据试试
 open out/demo_trajectory.html
-
-python3 build_trajectory.py            # 跑你自己的相册 -> out/trajectory.html
 ```
 
-需要 **macOS** 和 **Python 3.8+**，不依赖任何第三方包。如果 macOS 拒绝访问相册，
+然后指向你自己的照片，有哪种用哪种：
+
+```bash
+python3 build_trajectory.py                          # macOS 照片图库
+python3 build_trajectory.py --dir ~/Pictures         # 任意照片文件夹
+python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos 导出
+```
+
+**Python 3.8+，零第三方依赖，全平台可用。** `--dir` 和 `--takeout` 在哪都能跑，
+只有读 macOS 照片图库需要 macOS。如果 macOS 拒绝访问相册，
 到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里给终端授权。
+
+### 直接读照片文件
+
+`--dir` 递归扫描目录，用项目自带的小型 EXIF 解析器直接读 GPS ——
+不需要 Pillow，不需要 exiftool。支持 **JPEG、HEIC/HEIF、TIFF/DNG、PNG、WebP**。
+
+拍摄时间和坐标一样重要，因为所有分析都按**当地日期**归桶。
+时区按可信度依次推导：
+
+1. 相机写了 `OffsetTimeOriginal` 就用它；
+2. 否则用本地时间戳与 GPS 时钟（永远是 UTC）的差值，取整到 15 分钟；
+3. 都没有就按经度估算。
+
+`--takeout` 不用管这些：Google 的 `.json` sidecar 里坐标和 UTC 时间戳都是现成的。
 
 ## 页面上有什么
 
@@ -66,9 +87,11 @@ python3 build_trajectory.py            # 跑你自己的相册 -> out/trajectory
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
-| `--demo` | 关 | 用内置合成数据，不碰你的相册 |
+| `--demo` | 关 | 用内置合成数据，不碰真实照片 |
+| `--dir` | — | 读某个照片文件夹的 EXIF（全平台） |
+| `--takeout` | — | 读 Google Photos Takeout 导出（全平台） |
 | `--lang` | `zh` | 界面语言 `zh` / `en`（也决定地名用中文还是英文） |
-| `--db` | Photos 默认路径 | `Photos.sqlite` 位置 |
+| `--db` | Photos 默认路径 | `Photos.sqlite` 位置（默认数据源，macOS） |
 | `--out` | `out/…` | 输出路径 |
 | `--resident-days` | `45` | 待满多少天算常驻地 |
 | `--away-km` | `60` | 离家多远算在旅行 |
@@ -79,9 +102,10 @@ python3 build_trajectory.py            # 跑你自己的相册 -> out/trajectory
 
 这是整个项目的立身之本，所以说得具体些：
 
-- **绝不修改相册**。先复制再读 —— 在 APFS 上走写时复制克隆，瞬间完成、不占额外磁盘 ——
-  读完即删。这样也避免了 Photos.app 正在运行时读到写了一半的数据。
-- 只读元数据：经度、纬度、时间戳、时区。不碰图像本身、文件名、人脸、相簿。
+- **你指向的东西一律不会被修改**。照片图库先复制再读 —— 在 APFS 上走写时复制克隆，
+  瞬间完成、不占额外磁盘 —— 读完即删，也避免了 Photos.app 正在运行时读到写了一半的数据。
+  `--dir` 只以只读方式打开文件，且只读文件头。
+- 只读元数据：经度、纬度、时间戳、时区。不碰像素、文件名、人脸、相簿。
 - 输出页面**完全离线**：字体和底图以 data URI 内嵌，CSP 拦掉
   `fetch`、XHR、WebSocket 和远程图片，测试里有实证。
 - **`out/` 已在 .gitignore 里，请保持这样**。生成的页面含有你相册里的全部坐标，
@@ -89,12 +113,14 @@ python3 build_trajectory.py            # 跑你自己的相册 -> out/trajectory
 
 ## 局限
 
-- **只支持 macOS**，读的是 Apple 的 `Photos.sqlite` 结构。
-  欢迎贡献 EXIF 目录或 Google Takeout 的导入器。
 - **是离散采样，不是连续轨迹**。没拍照的日子就是空白，
   地图的疏密既反映你的行程，也反映你的拍照习惯。
-- 只有带定位的照片会出现。截图、扫描件、被抹掉 EXIF 的图会算进总数但无法定位。
-- 不同 macOS 版本的 schema 差异用列探测做了兼容降级，但很老的库仍可能失败 ——
+- 只有带定位的照片会出现。截图、下载图、被聊天软件转存过的图，EXIF 通常已被剥掉，
+  它们会算进总数但无法定位。某个真实的 5.4 万张图库里，69% 可定位，
+  且几乎全是相机直出的 HEIC。
+- **不读视频**，只读静态图片。
+- 读照片图库仅限 macOS，`--dir` 和 `--takeout` 不限。
+  不同 macOS 版本的 schema 差异用列探测做了兼容降级，但很老的库仍可能失败 ——
   遇到构建拒绝请带上你的 macOS 版本开 issue。
 
 ## 开发
@@ -102,12 +128,16 @@ python3 build_trajectory.py            # 跑你自己的相册 -> out/trajectory
 ```bash
 make demo      # 构建合成数据页面
 make en        # 构建英文 demo
-make check     # 冒烟测试：占位符、CSP、无外链、注入安全
+make test      # EXIF 解析器单元测试（不需要下载资产）
+make check     # 上面这些，加占位符、CSP、无外链、注入安全
 make clean     # 清掉生成的页面
 ```
 
 `build_trajectory.py` 负责抽取和分析，`template.html` 是全部前端，
 构建时注入一个 JSON。没有打包器，没有要装的依赖。
+
+EXIF 测试用 struct 逐字节合成样本文件，不提交二进制，
+所以期望坐标在测试源码里直接可读。CI 在 Linux 上跑 Python 3.8 和 3.12。
 
 ## 署名与许可
 

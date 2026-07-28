@@ -26,11 +26,15 @@ jobs:
           path: assets
           key: assets-v1
 
+      # Runs without any downloads, and proves the reader works off-macOS.
+      - name: EXIF reader unit tests
+        run: python3 tests/exif_test.py
+
       - name: Fetch assets
         run: ./fetch-assets.sh
 
-      - name: Smoke test
+      - name: End-to-end smoke test
         run: python3 tests/smoke_test.py
 
       - name: Byte-compile
-        run: python3 -m compileall -q build_trajectory.py tests/smoke_test.py
+        run: python3 -m compileall -q build_trajectory.py tests/
