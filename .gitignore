@@ -1,0 +1,20 @@
+# ---------------------------------------------------------------------------
+# Generated pages contain every coordinate from your photo library.
+# They must never be committed. This is the single most important rule here.
+# ---------------------------------------------------------------------------
+out/
+trajectory.html
+demo_trajectory.html
+
+# Downloaded third-party data (run ./fetch-assets.sh to recreate)
+assets/*.geojson
+assets/*.txt
+assets/*.zip
+assets/fonts/*.woff2
+assets/fonts/*.css
+
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+venv/
