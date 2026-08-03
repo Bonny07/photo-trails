@@ -26,9 +26,12 @@ jobs:
           path: assets
           key: assets-v1
 
-      # Runs without any downloads, and proves the reader works off-macOS.
+      # These need no downloads, and prove the reader works off-macOS.
       - name: EXIF reader unit tests
         run: python3 tests/exif_test.py
+
+      - name: Analysis unit tests
+        run: python3 tests/analyze_test.py
 
       - name: Fetch assets
         run: ./fetch-assets.sh

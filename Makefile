@@ -7,7 +7,7 @@ help:
 	@echo "make demo     build out/demo_trajectory.html from synthetic data"
 	@echo "make build    build out/trajectory.html from your Photos library"
 	@echo "make en       build the English demo"
-	@echo "make test     unit tests for the EXIF reader (no assets needed)"
+	@echo "make test     unit tests: EXIF reader and analysis (no assets needed)"
 	@echo "make check    unit tests plus an end-to-end build of the demo"
 	@echo "make clean    remove generated pages"
 
@@ -25,6 +25,7 @@ en: assets
 
 test:
 	$(PY) tests/exif_test.py
+	$(PY) tests/analyze_test.py
 
 check: test assets
 	$(PY) tests/smoke_test.py

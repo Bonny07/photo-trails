@@ -17,15 +17,18 @@ viewer, which is none of those. That gap is the opportunity.
 
 Do these before anything else; every idea below builds on this code.
 
-1. **`analyze()` has no tests.** Clustering, time-dependent home, trip
-   segmentation and noise flagging all live there, and a silent regression would
-   corrupt every user's map. Needs fixtures with known-correct answers: a move
-   mid-history, a same-day two-city trip, a GPS spike, a trip spanning a gap.
-2. **Home clustering uses a fixed 0.05° grid.** That is ~5.6 km at the equator
-   and ~2.8 km at 60°N, so the threshold silently means different things
-   depending on where you live. Should be metric, or scaled by cos(latitude).
+1. ~~**`analyze()` has no tests.**~~ Done — `tests/analyze_test.py` covers
+   clustering, time-dependent home, segmentation, gap merging, despiking, noise
+   flagging, `--exclude`, stats and the timeline. It also pins the two defects
+   below, so fixing them is now a matter of flipping a `known()` to a `check()`.
+2. **Home clustering uses a fixed 0.05° grid.** A degree of longitude is worth
+   half as much ground at 60°N as at the equator, so the threshold silently
+   means different things depending on where you live. The test demonstrates it:
+   an identical layout of two places 7 km apart resolves to **one home base at
+   the equator and two at 60°N**. Should be metric, or scaled by cos(latitude).
 3. **The antimeridian breaks framing.** Trip bounding boxes take min/max
-   longitude, so Fiji → Hawaii spans 335° and the camera zooms to nothing. The
+   longitude, so an Auckland → Fiji → Samoa trip produces a box spanning
+   **350.5° instead of about 9°**, and the camera zooms out to nothing. The
    great-circle arcs already handle the dateline; the bbox and initial fit do not.
 4. **`--dir` does not carry timezone forward.** The Photos path propagates the
    last known offset between photos; the directory path makes each photo guess

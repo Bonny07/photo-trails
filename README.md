@@ -147,7 +147,7 @@ This is the whole point of the project, so it is worth being precise:
 ```bash
 make demo      # build the synthetic page
 make en        # build the English demo
-make test      # EXIF reader unit tests (no downloads needed)
+make test      # unit tests: EXIF reader and analysis (no downloads needed)
 make check     # the above, plus placeholders, CSP, no remote URLs, injection safety
 make clean     # remove generated pages
 ```
@@ -157,8 +157,11 @@ front end and is injected with a single JSON payload at build time. There is no
 bundler and no dependency to install.
 
 The EXIF tests synthesise their sample files byte by byte rather than committing
-binaries, so the expected coordinates are readable in the test source. CI runs
-them on Linux across Python 3.8 and 3.12.
+binaries, so the expected coordinates are readable in the test source. The
+analysis tests build synthetic itineraries whose right answer is obvious by
+construction — a move mid-history, two cities in one day, a GPS spike — and also
+pin two known defects listed in [ROADMAP.md](ROADMAP.md), reporting them without
+failing the build. CI runs everything on Linux across Python 3.8 and 3.12.
 
 ## Credits and licence
 

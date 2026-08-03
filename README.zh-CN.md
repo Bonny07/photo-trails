@@ -128,7 +128,7 @@ python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos 导�
 ```bash
 make demo      # 构建合成数据页面
 make en        # 构建英文 demo
-make test      # EXIF 解析器单元测试（不需要下载资产）
+make test      # 单元测试：EXIF 解析器 + 分析逻辑（不需要下载资产）
 make check     # 上面这些，加占位符、CSP、无外链、注入安全
 make clean     # 清掉生成的页面
 ```
@@ -137,7 +137,10 @@ make clean     # 清掉生成的页面
 构建时注入一个 JSON。没有打包器，没有要装的依赖。
 
 EXIF 测试用 struct 逐字节合成样本文件，不提交二进制，
-所以期望坐标在测试源码里直接可读。CI 在 Linux 上跑 Python 3.8 和 3.12。
+所以期望坐标在测试源码里直接可读。分析测试构造「答案由构造方式决定」的合成行程 ——
+中途搬家、一天跨两城、一个 GPS 尖刺 —— 并且钉住了
+[ROADMAP.md](ROADMAP.md) 里记录的两个已知缺陷：报告出来但不让构建失败。
+CI 在 Linux 上跑 Python 3.8 和 3.12。
 
 ## 署名与许可
 
