@@ -32,10 +32,12 @@ Do these before anything else; every idea below builds on this code.
    circular mean, so averaging 178 and −172 no longer lands in the Atlantic;
    and the map itself tiles horizontally, with polylines unwrapped against the
    previous vertex so nothing tears at the seam.
-4. **`--dir` does not carry timezone forward.** The Photos path propagates the
-   last known offset between photos; the directory path makes each photo guess
-   from longitude alone, which near a timezone boundary can land a photo on the
-   wrong day. Same-batch interpolation fixes it.
+4. ~~**`--dir` does not carry timezone forward.**~~ Done — both sources now use
+   the same rule: a photo that recorded no zone borrows one from the nearest
+   photo *in time* that did, provided it is within two days (same trip,
+   plausibly the same zone), and only then falls back to a longitude estimate.
+   This also fixed the Photos path, which used to inherit the previous photo's
+   zone no matter how many months ago that photo was taken.
 
 ## The three bets
 

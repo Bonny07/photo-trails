@@ -97,8 +97,8 @@ def gps_tags(with_utc=False):
     return tags
 
 
-def exif_tags(offset_str=None):
-    tags = [(0x9003, 2, "2024:06:15 14:30:00")]
+def exif_tags(offset_str=None, when="2024:06:15 14:30:00"):
+    tags = [(0x9003, 2, when)]
     if offset_str:
         tags.append((0x9011, 2, offset_str))
     return tags
@@ -218,6 +218,34 @@ def main():
     pts, total, gps = bt.extract_dir(d, verbose=False)
     check("walks subdirectories, counts images only", total == 2, total)
     check("returns only locatable photos", gps == 1 and len(pts) == 1, (gps, pts))
+
+    print("[borrowing a timezone from neighbouring photos]")
+    # Tokyo coordinates: a longitude guess gives +09:00 by luck, so put the
+    # camera somewhere the guess is plainly wrong instead. Kathmandu runs
+    # +05:45, which no longitude estimate would ever produce.
+    npl = [(27, 1), (43, 1), (0, 1)], [(85, 1), (19, 1), (0, 1)]
+    def nepal(offset_str, when):
+        return build_tiff(exif_tags(offset_str, when),
+                          [(0x0001, 2, "N"), (0x0002, 5, npl[0]),
+                           (0x0003, 2, "E"), (0x0004, 5, npl[1])])
+
+    d = os.path.join(tmp, "nepal")
+    os.makedirs(d)
+    write(d, "with_zone.jpg", wrap_jpeg(nepal("+05:45", "2024:06:15 09:00:00")))
+    write(d, "no_zone.jpg", wrap_jpeg(nepal(None, "2024:06:15 15:00:00")))
+    pts, _t, _g = bt.extract_dir(d, verbose=False)
+    offs = sorted(p[1] for p in pts)
+    check("a photo missing its zone borrows one from the same trip",
+          offs == [20700, 20700], offs)
+
+    far = os.path.join(tmp, "nepal_far")
+    os.makedirs(far)
+    write(far, "with_zone.jpg", wrap_jpeg(nepal("+05:45", "2024:06:15 09:00:00")))
+    write(far, "years_later.jpg", wrap_jpeg(nepal(None, "2019:01:02 15:00:00")))
+    pts, _t, _g = bt.extract_dir(far, verbose=False)
+    offs = sorted(p[1] for p in pts)
+    check("but not from one years away — the longitude estimate stands",
+          offs == [20700, 21600], offs)   # +05:45 recorded, +06:00 estimated
 
     print("[google takeout]")
     tk = os.path.join(tmp, "Takeout", "Google Photos", "2024")

@@ -520,13 +520,16 @@ def extract_photos(db_path, verbose=True):
             off = None
         pts.append((t, off, float(lat), float(lon)))
     pts.sort(key=lambda p: p[0])
-    # Carry the previous photo's timezone forward when one is missing.
-    out, last_off = [], 0
+    # Assets without a recorded zone borrow one from the nearest asset in time
+    # that has it, rather than inheriting whatever the previous photo said no
+    # matter how long ago that was.
+    known = sorted((t, o) for t, o, _la, _lo in pts if o is not None)
+    out = []
     for t, off, lat, lon in pts:
         if off is None:
-            off = last_off
-        else:
-            last_off = off
+            off = borrow_zone(t, known)
+            if off is None:
+                off = zone_from_longitude(lon)
         out.append((t, off, lat, lon))
     return out, total, len(rows)
 
@@ -700,16 +703,41 @@ def _parse_exif_tiff(buf):
         off = int(round((naive - gps_utc) / 900.0)) * 900
         if abs(off) > 50400:
             off = None
-    if off is None:
-        off = int(round(lon / 15.0)) * 3600            # last resort: longitude
-
-    if local_dt is not None:
-        ts_utc = local_dt.replace(tzinfo=timezone.utc).timestamp() - off
-    elif gps_utc is not None:
-        ts_utc = gps_utc
-    else:
+    local_ts = (local_dt.replace(tzinfo=timezone.utc).timestamp()
+                if local_dt is not None else None)
+    if local_ts is None and gps_utc is None:
         return None                                    # undateable; skip it
-    return lat, lon, ts_utc, off
+    # `off` stays None when the file said nothing about its zone, so the caller
+    # can look at neighbouring photos before falling back to a guess.
+    return lat, lon, local_ts, gps_utc, off
+
+
+def zone_from_longitude(lon):
+    return int(round(lon / 15.0)) * 3600
+
+
+def resolve_time(lat, lon, local_ts, gps_utc, off):
+    """-> (utc timestamp, zone offset), guessing the zone only as a last resort."""
+    if off is None:
+        off = zone_from_longitude(lon)
+    if local_ts is not None:
+        return local_ts - off, off
+    return gps_utc, off
+
+
+def borrow_zone(want_ts, known, max_gap_s=172800):
+    """The zone from the nearest photo in time that recorded one, if it is close
+    enough to plausibly be the same trip. `known` is sorted [(ts, offset)]."""
+    if not known:
+        return None
+    i = bisect.bisect_left(known, (want_ts, -(1 << 62)))
+    best = None
+    for j in (i - 1, i):
+        if 0 <= j < len(known):
+            gap = abs(known[j][0] - want_ts)
+            if gap <= max_gap_s and (best is None or gap < best[0]):
+                best = (gap, known[j][1])
+    return best[1] if best else None
 
 
 def _exif_from_jpeg(f):
@@ -905,9 +933,8 @@ def _heic_iloc(f, body, stop, want_id):
     return None
 
 
-def read_photo_location(path):
-    """-> (ts_utc, tz_offset, lat, lon) or None. Never raises."""
-    ext = os.path.splitext(path)[1].lower()
+def read_photo_raw(path):
+    """-> (lat, lon, local_ts, gps_utc, offset_or_None) or None. Never raises."""
     try:
         with open(path, "rb") as f:
             sig = f.read(12)
@@ -926,13 +953,19 @@ def read_photo_location(path):
                 blob = f.read(min(os.path.getsize(path), 8 << 20))
             if not blob:
                 return None
-            got = _parse_exif_tiff(blob)
+            return _parse_exif_tiff(blob)
     except (OSError, ValueError, struct.error, IndexError, KeyError,
             OverflowError, ZeroDivisionError):
         return None
+
+
+def read_photo_location(path):
+    """-> (ts_utc, tz_offset, lat, lon) for one file on its own, or None."""
+    got = read_photo_raw(path)
     if not got:
         return None
-    lat, lon, ts, off = got
+    lat, lon, local_ts, gps_utc, off = got
+    ts, off = resolve_time(lat, lon, local_ts, gps_utc, off)
     return (ts, off, lat, lon)
 
 
@@ -954,15 +987,28 @@ def extract_dir(root, verbose=True):
         print("      {} image files; reading EXIF ...".format(len(files)),
               flush=True)
 
-    pts = []
-    done = 0
+    raw, done = [], 0
     with futures.ThreadPoolExecutor(max_workers=8) as pool:
-        for got in pool.map(read_photo_location, files, chunksize=32):
+        for got in pool.map(read_photo_raw, files, chunksize=32):
             done += 1
             if got:
-                pts.append(got)
+                raw.append(got)
             if verbose and done % 2000 == 0:
                 print("      {}/{} ...".format(done, len(files)), flush=True)
+
+    # Cameras write the zone inconsistently, and a photo that has to fall back
+    # to a longitude guess can land on the wrong local day near a boundary.
+    # Sort provisionally, then let each guesser borrow from the nearest photo
+    # in the same batch that actually recorded a zone.
+    raw.sort(key=lambda r: resolve_time(*r)[0])
+    known = sorted((resolve_time(*r)[0], r[4]) for r in raw if r[4] is not None)
+    pts = []
+    for lat, lon, local_ts, gps_utc, off in raw:
+        if off is None:
+            off = borrow_zone(resolve_time(lat, lon, local_ts, gps_utc, None)[0],
+                              known)
+        ts, off = resolve_time(lat, lon, local_ts, gps_utc, off)
+        pts.append((ts, off, lat, lon))
     pts.sort(key=lambda p: p[0])
     return pts, len(files), len(pts)
 
