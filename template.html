@@ -400,25 +400,40 @@ const view = { x: W/2, y: W/2, k: 0.2 };
 let fitK = 0.2, selTrip = -1, previewTrip = -1, hoverDay = -1, painted = false, userTouched = false;
 const TICK = { t: 0 };
 
+/* The world tiles horizontally, so "how wide is the data" is a question about
+   an arc, not an interval: find the widest empty wedge and span the rest.
+   Without this, anyone whose photos sit either side of the antimeridian gets a
+   bounding box the width of the planet and a camera zoomed out to nothing. */
 function dataBBox(){
-  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
-  for (let i=0;i<ND;i++){ if(DX[i]<x0)x0=DX[i]; if(DX[i]>x1)x1=DX[i]; if(DY[i]<y0)y0=DY[i]; if(DY[i]>y1)y1=DY[i]; }
-  if (ND===0){ x0=0;y0=0;x1=W;y1=W; }
+  if (!ND) return [0,0,W,W];
+  let y0=1e9,y1=-1e9;
+  for (let i=0;i<ND;i++){ if(DY[i]<y0)y0=DY[i]; if(DY[i]>y1)y1=DY[i]; }
+  let widest=-1, at=0;
+  for (let i=0;i<ND;i++){                      /* DX arrives sorted ascending */
+    const gap = (i+1<ND) ? DX[i+1]-DX[i] : (DX[0]+W)-DX[i];
+    if (gap>widest){ widest=gap; at=i; }
+  }
+  let x0 = DX[(at+1)%ND], x1 = DX[at];
+  if (x1 < x0) x1 += W;
   return [x0,y0,x1,y1];
 }
+const normX = x => ((x % W) + W) % W;
 function computeFit(b, pad){
   const dw = Math.max(b[2]-b[0], 1e-6), dh = Math.max(b[3]-b[1], 1e-6);
   const k = Math.min(Math.max(Math.min((cw*(1-pad))/dw, (ch*(1-pad))/dh), 0.02), 1400);
-  return { x:(b[0]+b[2])/2, y:(b[1]+b[3])/2, k };
+  return { x:normX((b[0]+b[2])/2), y:(b[1]+b[3])/2, k };
 }
 let glideRaf = 0;
 function cancelGlide(){ if (glideRaf){ cancelAnimationFrame(glideRaf); glideRaf=0; } }
 function glideTo(t, ms){
   cancelGlide();
   const x0=view.x, y0=view.y, k0=Math.log(view.k), k1=Math.log(t.k), t0=performance.now();
+  let tx = t.x;                       /* glide the short way round the world */
+  while (tx - x0 >  W/2) tx -= W;
+  while (tx - x0 < -W/2) tx += W;
   const step = now => {
     const p = Math.min(1,(now-t0)/(ms||650)), e = 1-Math.pow(1-p,3);
-    view.x = x0+(t.x-x0)*e; view.y = y0+(t.y-y0)*e; view.k = Math.exp(k0+(k1-k0)*e);
+    view.x = normX(x0+(tx-x0)*e); view.y = y0+(t.y-y0)*e; view.k = Math.exp(k0+(k1-k0)*e);
     schedule();
     glideRaf = p<1 ? requestAnimationFrame(step) : 0;
   };
@@ -443,8 +458,34 @@ function resize(){
   cv.width = Math.round(cw*dpr); cv.height = Math.round(ch*dpr);
   schedule();
 }
-const sx = X => (X-view.x)*view.k + cw/2;
+/* Every feature is drawn on whichever copy of the tiled world sits nearest the
+   view centre, so nothing is stranded on the far side of the antimeridian. */
+const sx = X => {
+  let d = X - view.x;
+  if (d >  W/2) d -= W;
+  else if (d < -W/2) d += W;
+  return d*view.k + cw/2;
+};
 const sy = Y => (Y-view.y)*view.k + ch/2;
+/* Points independently snapped to the nearest copy would tear a polyline in
+   half at the seam; unwrap each vertex relative to the previous one instead. */
+function screenPath(worldPts){
+  const out = [];
+  let prev = null;
+  for (const p of worldPts){
+    let x = p[0];
+    if (prev === null){
+      let d = x - view.x;
+      if (d > W/2) x -= W; else if (d < -W/2) x += W;
+    } else {
+      while (x - prev >  W/2) x -= W;
+      while (x - prev < -W/2) x += W;
+    }
+    prev = x;
+    out.push([(x-view.x)*view.k + cw/2, sy(p[1])]);
+  }
+  return out;
+}
 
 /* ================= render ================= */
 let raf = 0;
@@ -463,16 +504,21 @@ function render(){
   ctx.fillStyle = ag; ctx.fillRect(0,0,cw,ch);
   drawStars();
 
-  ctx.setTransform(view.k*dpr,0,0,view.k*dpr,(cw/2-view.x*view.k)*dpr,(ch/2-view.y*view.k)*dpr);
-  ctx.fillStyle = '#0f1420';
-  ctx.fill(landPath);
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = 1/view.k;
-  ctx.strokeStyle = 'rgba(150,175,255,.17)';
-  ctx.stroke(landPath);
-  ctx.lineWidth = 1/view.k;
-  ctx.strokeStyle = 'rgba(150,175,255,.045)';
-  ctx.stroke(gratPath);
+  /* Tile the basemap so panning past the antimeridian shows land, not void. */
+  const halfSpan = cw/2/view.k;
+  for (const off of [-W, 0, W]){
+    if (off + W < view.x - halfSpan || off > view.x + halfSpan) continue;
+    ctx.setTransform(view.k*dpr,0,0,view.k*dpr,
+                     (cw/2-(view.x-off)*view.k)*dpr,(ch/2-view.y*view.k)*dpr);
+    ctx.fillStyle = '#0f1420';
+    ctx.fill(landPath);
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 1/view.k;
+    ctx.strokeStyle = 'rgba(150,175,255,.17)';
+    ctx.stroke(landPath);
+    ctx.strokeStyle = 'rgba(150,175,255,.045)';
+    ctx.stroke(gratPath);
+  }
 
   ctx.setTransform(dpr,0,0,dpr,0,0);
   drawEdgeLabels();
@@ -520,10 +566,16 @@ function drawDust(){
   ctx.globalCompositeOperation = 'lighter';
   ctx.fillStyle = '#f2c14e';
   const pad = 24, playing = PB.on;
-  const wx0 = view.x - (cw/2 + pad)/view.k, wx1 = view.x + (cw/2 + pad)/view.k;
-  const i0 = lowerBound(DX, wx0), i1 = lowerBound(DX, wx1);
+  const half = (cw/2 + pad)/view.k;
   const glow = view.k < 50;
-  for (let i=i0;i<i1;i++){
+  /* The visible span can straddle the seam, in which case it is two ranges. */
+  let spans;
+  if (half*2 >= W)              spans = [[0, W]];
+  else if (view.x - half < 0)   spans = [[view.x - half + W, W], [0, view.x + half]];
+  else if (view.x + half > W)   spans = [[view.x - half, W], [0, view.x + half - W]];
+  else                          spans = [[view.x - half, view.x + half]];
+  for (const [lo, hi] of spans)
+  for (let i=lowerBound(DX, lo), i1=lowerBound(DX, hi); i<i1; i++){
     if (playing && DB[i] > PB.dayIdx) continue;
     const y = sy(DY[i]); if (y<-pad||y>ch+pad) continue;
     const x = sx(DX[i]);
@@ -547,13 +599,16 @@ function drawDust(){
 }
 
 function tripOnScreen(t){
-  let x0=sx(projX(t.bbox[0])), x1=sx(projX(t.bbox[2]));
-  let y0=sy(projY(t.bbox[3])), y1=sy(projY(t.bbox[1]));
-  if (t.h){
-    const hx=sx(projX(t.h[1])), hy=sy(projY(t.h[0]));
-    x0=Math.min(x0,hx); x1=Math.max(x1,hx); y0=Math.min(y0,hy); y1=Math.max(y1,hy);
-  }
-  return !(x1<-60 || x0>cw+60 || y1<-60 || y0>ch+60);
+  /* bbox[2] may sit past 180 so that the width stays honest across the
+     dateline; add the width to the wrapped start rather than wrapping both. */
+  const x0 = sx(projX(t.bbox[0]));
+  const x1 = x0 + (projX(t.bbox[2]) - projX(t.bbox[0])) * view.k;
+  const y0 = sy(projY(t.bbox[3])), y1 = sy(projY(t.bbox[1]));
+  const boxOn = !(x1<-60 || x0>cw+60 || y1<-60 || y0>ch+60);
+  if (boxOn || !t.h) return boxOn;
+  const hx = sx(projX(t.h[1])), hy = sy(projY(t.h[0]));
+  return !(Math.max(x1,hx)<-60 || Math.min(x0,hx)>cw+60 ||
+           Math.max(y1,hy)<-60 || Math.min(y0,hy)>ch+60);
 }
 function gcArc(lat1,lon1,lat2,lon2){
   const r=Math.PI/180;
@@ -563,29 +618,27 @@ function gcArc(lat1,lon1,lat2,lon2){
   const om=Math.acos(dot), out=[];
   if (om<1e-7) return [[projX(lon1),projY(lat1),false],[projX(lon2),projY(lat2),false]];
   const so=Math.sin(om), n=24;
-  let prevLon=lon1;
   for (let i=0;i<=n;i++){
     const t=i/n, a=Math.sin((1-t)*om)/so, b=Math.sin(t*om)/so;
     const v=[a*p[0]+b*q[0], a*p[1]+b*q[1], a*p[2]+b*q[2]];
     const lat=Math.asin(Math.max(-1,Math.min(1,v[2])))/r;
     const lon=Math.atan2(v[1],v[0])/r;
-    out.push([projX(lon),projY(lat), Math.abs(lon-prevLon)>180]);
-    prevLon=lon;
+    out.push([projX(lon),projY(lat)]);       /* screenPath keeps it continuous */
   }
   return out;
 }
 function strokeArcPartial(arc, prog){
   if (prog<=0) return;
-  const n = arc.length-1, lim = prog*n;
+  const sp = screenPath(arc);
+  const n = sp.length-1, lim = prog*n;
   ctx.beginPath();
-  ctx.moveTo(sx(arc[0][0]), sy(arc[0][1]));
+  ctx.moveTo(sp[0][0], sp[0][1]);
   for (let i=1;i<=n;i++){
-    const X=sx(arc[i][0]), Y=sy(arc[i][1]);
-    if (arc[i][2]){ ctx.moveTo(X,Y); continue; }
-    if (i<=lim){ ctx.lineTo(X,Y); }
+    if (i<=lim){ ctx.lineTo(sp[i][0], sp[i][1]); }
     else {
       const f=lim-(i-1);
-      if (f>0){ const Xp=sx(arc[i-1][0]), Yp=sy(arc[i-1][1]); ctx.lineTo(Xp+(X-Xp)*f, Yp+(Y-Yp)*f); }
+      if (f>0) ctx.lineTo(sp[i-1][0]+(sp[i][0]-sp[i-1][0])*f,
+                          sp[i-1][1]+(sp[i][1]-sp[i-1][1])*f);
       break;
     }
   }
@@ -609,7 +662,7 @@ function drawTripPath(t, sel, uptoDay){
   let pts = t.pts;
   if (uptoDay!==undefined) pts = pts.filter(p=>p[2]<=uptoDay);
   if (!pts.length) return;
-  const sp = pts.map(p=>[sx(p[0]), sy(p[1])]);
+  const sp = screenPath(pts);
   ctx.lineJoin = ctx.lineCap = 'round';
   if (t.sus) ctx.setLineDash([2,4]);
   let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
@@ -800,7 +853,7 @@ cv.addEventListener('pointermove', e=>{
   if (dragging){
     const dx=e.clientX-px, dy=e.clientY-py; px=e.clientX; py=e.clientY;
     moved += Math.abs(dx)+Math.abs(dy);
-    view.x -= dx/view.k; view.y -= dy/view.k;
+    view.x = normX(view.x - dx/view.k); view.y -= dy/view.k;
     hideTip(); hoverDay=-1; schedule();
   } else {
     if (PB.on){ hideTip(); return; }
@@ -824,14 +877,11 @@ cv.addEventListener('pointerup', e=>{
   let best=-1, bd=8*8;
   for (let ti=0;ti<TRIPS.length;ti++){
     if (isHidden(TRIPS[ti]) || !tripOnScreen(TRIPS[ti])) continue;
-    const pts=TRIPS[ti].pts;
-    for (let j=0;j<pts.length;j++){
-      const x1=sx(pts[j][0]), y1=sy(pts[j][1]);
+    const sp=screenPath(TRIPS[ti].pts);
+    for (let j=0;j<sp.length;j++){
       let d2;
-      if (j>0){
-        const x0=sx(pts[j-1][0]), y0=sy(pts[j-1][1]);
-        d2=segDist2(mx,my,x0,y0,x1,y1);
-      } else d2=(x1-mx)**2+(y1-my)**2;
+      if (j>0) d2=segDist2(mx,my,sp[j-1][0],sp[j-1][1],sp[j][0],sp[j][1]);
+      else d2=(sp[j][0]-mx)**2+(sp[j][1]-my)**2;
       if (d2<bd){ bd=d2; best=ti; }
     }
   }
@@ -853,7 +903,7 @@ cv.addEventListener('wheel', e=>{
   const mx=e.clientX-rect.left, my=e.clientY-rect.top;
   const wx = view.x + (mx-cw/2)/view.k, wy = view.y + (my-ch/2)/view.k;
   view.k = Math.min(1400, Math.max(fitK*0.5, view.k*Math.exp(-e.deltaY*0.0016)));
-  view.x = wx - (mx-cw/2)/view.k; view.y = wy - (my-ch/2)/view.k;
+  view.x = normX(wx - (mx-cw/2)/view.k); view.y = wy - (my-ch/2)/view.k;
   schedule();
 }, {passive:false});
 cv.addEventListener('dblclick', e=>{
@@ -861,7 +911,7 @@ cv.addEventListener('dblclick', e=>{
   const mx=e.clientX-rect.left, my=e.clientY-rect.top;
   const wx = view.x + (mx-cw/2)/view.k, wy = view.y + (my-ch/2)/view.k;
   view.k = Math.min(1400, view.k*2);
-  view.x = wx - (mx-cw/2)/view.k; view.y = wy - (my-ch/2)/view.k;
+  view.x = normX(wx - (mx-cw/2)/view.k); view.y = wy - (my-ch/2)/view.k;
   schedule();
 });
 document.getElementById('zin').onclick = ()=>{ if(PB.on) pbFollowOff(); view.k=Math.min(1400,view.k*1.6); schedule(); };
@@ -1441,14 +1491,17 @@ function pbCamera(now){
     const dur = PB.justStarted ? 0
       : shot.key.startsWith('era') ? 2100
       : (shot.far>1500 ? 2000 : 1450);
-    PB.trans = {x0:view.x, y0:view.y, k0:view.k, tgt:shot.tgt, t0:now, dur};
+    let tx = shot.tgt.x;                /* cut across the seam, not around it */
+    while (tx - view.x >  W/2) tx -= W;
+    while (tx - view.x < -W/2) tx += W;
+    PB.trans = {x0:view.x, y0:view.y, k0:view.k, tgt:shot.tgt, tx, t0:now, dur};
     PB.justStarted = false;
   }
   if (PB.trans){
     const tr = PB.trans;
     const p = tr.dur ? Math.min(1,(now-tr.t0)/tr.dur) : 1;
     const e = p<.5 ? 4*p*p*p : 1-Math.pow(-2*p+2,3)/2;
-    view.x = tr.x0 + (tr.tgt.x-tr.x0)*e;
+    view.x = normX(tr.x0 + (tr.tx-tr.x0)*e);
     view.y = tr.y0 + (tr.tgt.y-tr.y0)*e;
     view.k = Math.exp(Math.log(tr.k0) + (Math.log(tr.tgt.k)-Math.log(tr.k0))*e);
     if (p>=1) PB.trans = null;

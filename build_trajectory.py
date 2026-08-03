@@ -48,6 +48,9 @@ HAN_RE = re.compile(r"[一-鿿]")
 CITY_FEATURE_CODES = {"PPLC", "PPLA", "PPLA2", "PPLA3", "PPL", "PPLG"}
 
 
+DEG_KM = 111.32  # ground distance of one degree of latitude
+
+
 def haversine_km(lat1, lon1, lat2, lon2):
     r = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -55,6 +58,96 @@ def haversine_km(lat1, lon1, lat2, lon2):
     dl = math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def mean_longitude(lons):
+    """Circular mean. Averaging 178 and -172 arithmetically lands in the
+    Atlantic; on the circle it correctly lands at 183 -> -177."""
+    if not lons:
+        return 0.0
+    x = sum(math.cos(math.radians(v)) for v in lons)
+    y = sum(math.sin(math.radians(v)) for v in lons)
+    if abs(x) < 1e-12 and abs(y) < 1e-12:
+        return lons[0]
+    return math.degrees(math.atan2(y, x))
+
+
+def lon_extent(lons):
+    """Smallest arc of longitude containing every value, as (start, end) with
+    end >= start. `end` may exceed 180 so that end - start is the true width:
+    a hop from Fiji to Samoa reads as 9 degrees, not 350."""
+    if not lons:
+        return 0.0, 0.0
+    s = sorted(lons)
+    if len(s) == 1:
+        return s[0], s[0]
+    widest, at = -1.0, 0
+    for i in range(len(s)):
+        gap = (s[i + 1] - s[i]) if i + 1 < len(s) else (s[0] + 360.0 - s[i])
+        if gap > widest:
+            widest, at = gap, i
+    start = s[(at + 1) % len(s)]
+    end = s[at]
+    if end < start:
+        end += 360.0
+    return start, end
+
+
+def cluster_by_distance(points, link_km):
+    """Single-link clustering of (lat, lon) by real ground distance.
+
+    A grid is used only to find candidate neighbours; membership is decided by
+    haversine, so an identical layout clusters identically at the equator and at
+    60 degrees north. Longitude buckets wrap, so places either side of the
+    antimeridian can still meet. Returns a list of index lists.
+    """
+    n = len(points)
+    lat_cell = link_km / DEG_KM
+
+    def lon_cell(band):
+        lat_c = min(89.9, abs((band + 0.5) * lat_cell))
+        span = DEG_KM * max(math.cos(math.radians(lat_c)), 1e-3)
+        return min(360.0, link_km / span)
+
+    buckets, home_band = {}, []
+    for i, (lat, lon) in enumerate(points):
+        b = int(math.floor(lat / lat_cell))
+        lc = lon_cell(b)
+        cols = max(1, int(math.ceil(360.0 / lc)))
+        buckets.setdefault((b, int(math.floor((lon + 180.0) / lc)) % cols),
+                           []).append(i)
+        home_band.append(b)
+
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i, (lat, lon) in enumerate(points):
+        b0 = home_band[i]
+        for b in (b0 - 1, b0, b0 + 1):
+            lc = lon_cell(b)
+            cols = max(1, int(math.ceil(360.0 / lc)))
+            c0 = int(math.floor((lon + 180.0) / lc))
+            # +/-2 columns: the band's cosine is taken at its centre, so allow
+            # a column of slack rather than trusting that approximation.
+            for c in range(c0 - 2, c0 + 3):
+                for j in buckets.get((b, c % cols), ()):
+                    if j != i and haversine_km(lat, lon, *points[j]) <= link_km:
+                        union(i, j)
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
 
 
 # ---------------------------------------------------------------- i18n
@@ -972,7 +1065,7 @@ def demo_points():
 
 def analyze(points, city_index, country_names, lang="zh",
             resident_min_days=45, away_km=60.0, gap_days=3, seg_km=8.0,
-            exclude=None):
+            place_km=8.0, exclude=None):
     # --- GPS despiking: a point implying >1100 km/h that immediately doubles
     #     back is dirty EXIF, not travel ---
     if len(points) >= 3:
@@ -1035,35 +1128,15 @@ def analyze(points, city_index, country_names, lang="zh",
         days.append({"d": d, "lat": main["lat"], "lon": main["lon"],
                      "n": len(pl), "segs": segs})
 
-    # --- Home clustering: 0.05-degree grid, 8-way merge, voted by days ---
-    cell = 0.05
-    cells = {}
-    for i, day in enumerate(days):
-        key = (int(math.floor(day["lat"] / cell)), int(math.floor(day["lon"] / cell)))
-        cells.setdefault(key, []).append(i)
-    visited, clusters = set(), []
-    for key in cells:
-        if key in visited:
-            continue
-        comp, queue = [], [key]
-        visited.add(key)
-        while queue:
-            k = queue.pop()
-            comp.append(k)
-            for di in (-1, 0, 1):
-                for dj in (-1, 0, 1):
-                    nk = (k[0] + di, k[1] + dj)
-                    if nk in cells and nk not in visited:
-                        visited.add(nk)
-                        queue.append(nk)
-        idxs = [i for k in comp for i in cells[k]]
+    # --- Home clustering: days within place_km of each other are one place ---
+    clusters = []
+    for idxs in cluster_by_distance([(d["lat"], d["lon"]) for d in days], place_km):
         ndays = len(idxs)
-        w = sum(days[i]["n"] for i in idxs)
-        clat = sum(days[i]["lat"] for i in idxs) / ndays
-        clon = sum(days[i]["lon"] for i in idxs) / ndays
         dts = [days[i]["d"] for i in idxs]
         clusters.append({
-            "lat": clat, "lon": clon, "days": ndays, "photos": w,
+            "lat": sum(days[i]["lat"] for i in idxs) / ndays,
+            "lon": mean_longitude([days[i]["lon"] for i in idxs]),
+            "days": ndays, "photos": sum(days[i]["n"] for i in idxs),
             "first": min(dts), "last": max(dts), "idxs": idxs,
         })
     clusters.sort(key=lambda c: -c["days"])
@@ -1165,7 +1238,7 @@ def analyze(points, city_index, country_names, lang="zh",
             if c >= 0 and (not cities_seq or cities_seq[-1] != c):
                 cities_seq.append(c)
         lats = [s["lat"] for _, s in segs]
-        lons = [s["lon"] for _, s in segs]
+        lon0, lon1 = lon_extent([s["lon"] for _, s in segs])
         h = home_at(pl[0]["d"])
         far = max(
             (haversine_km(s["lat"], s["lon"], h["lat"], h["lon"]) for _, s in segs),
@@ -1188,7 +1261,9 @@ def analyze(points, city_index, country_names, lang="zh",
             "far": round(far), "km": round(km),
             "h": [round(h["lat"], 4), round(h["lon"], 4)] if h else None,
             "era": era_of(h) if h else 0, "sus": sus,
-            "bbox": [min(lons), min(lats), max(lons), max(lats)],
+            # lon1 may exceed 180 so that lon1 - lon0 is the true width even
+            # when the trip straddles the antimeridian.
+            "bbox": [lon0, min(lats), lon1, max(lats)],
         })
     trip_objs.sort(key=lambda t: t["s"], reverse=True)
     day_trip = {}
@@ -1330,6 +1405,8 @@ def main():
                     help="distance from home that counts as travelling")
     ap.add_argument("--seg-km", type=float, default=8,
                     help="jump within a day that starts a new stay segment")
+    ap.add_argument("--place-km", type=float, default=8,
+                    help="how close two days must be to count as the same place")
     ap.add_argument("--exclude", default="",
                     help="comma-separated trip start dates (YYYY-MM-DD) to drop as noise")
     args = ap.parse_args()
@@ -1369,7 +1446,7 @@ def main():
 
     data = analyze(points, ci, cn, lang=args.lang,
                    resident_min_days=args.resident_days, away_km=args.away_km,
-                   seg_km=args.seg_km,
+                   seg_km=args.seg_km, place_km=args.place_km,
                    exclude={s.strip() for s in args.exclude.split(",") if s.strip()})
     data["stats"]["total"] = total
     data["basemap"] = basemap

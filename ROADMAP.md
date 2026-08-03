@@ -21,15 +21,17 @@ Do these before anything else; every idea below builds on this code.
    clustering, time-dependent home, segmentation, gap merging, despiking, noise
    flagging, `--exclude`, stats and the timeline. It also pins the two defects
    below, so fixing them is now a matter of flipping a `known()` to a `check()`.
-2. **Home clustering uses a fixed 0.05° grid.** A degree of longitude is worth
-   half as much ground at 60°N as at the equator, so the threshold silently
-   means different things depending on where you live. The test demonstrates it:
-   an identical layout of two places 7 km apart resolves to **one home base at
-   the equator and two at 60°N**. Should be metric, or scaled by cos(latitude).
-3. **The antimeridian breaks framing.** Trip bounding boxes take min/max
-   longitude, so an Auckland → Fiji → Samoa trip produces a box spanning
-   **350.5° instead of about 9°**, and the camera zooms out to nothing. The
-   great-circle arcs already handle the dateline; the bbox and initial fit do not.
+2. ~~**Home clustering uses a fixed 0.05° grid.**~~ Done — clustering is now
+   single-link on real ground distance (`--place-km`, default 8), with a grid
+   used only to find candidate neighbours. An identical layout now yields the
+   same answer at the equator and at 60°N, and the same real library still
+   resolves to the same three home bases as before.
+3. ~~**The antimeridian breaks framing.**~~ Done, on both sides. Trip bounding
+   boxes now take the smallest arc containing every longitude, so an Auckland →
+   Fiji → Samoa trip reads as 9° rather than 350°; cluster centroids use a
+   circular mean, so averaging 178 and −172 no longer lands in the Atlantic;
+   and the map itself tiles horizontally, with polylines unwrapped against the
+   previous vertex so nothing tears at the seam.
 4. **`--dir` does not carry timezone forward.** The Photos path propagates the
    last known offset between photos; the directory path makes each photo guess
    from longitude alone, which near a timezone boundary can land a photo on the
