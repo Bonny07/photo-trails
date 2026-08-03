@@ -12,6 +12,7 @@ assets/*.txt
 assets/*.zip
 assets/fonts/*.woff2
 assets/fonts/*.css
+assets/fonts/*.txt
 
 __pycache__/
 *.py[cod]
