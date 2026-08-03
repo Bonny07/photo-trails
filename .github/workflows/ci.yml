@@ -24,7 +24,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: assets
-          key: assets-v1
+          key: assets-v2
 
       # These need no downloads, and prove the reader works off-macOS.
       - name: EXIF reader unit tests

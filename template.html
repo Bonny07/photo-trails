@@ -378,6 +378,24 @@ const gratPath = new Path2D();
 for (let lon=-180; lon<=180; lon+=10){ gratPath.moveTo(projX(lon),projY(84)); gratPath.lineTo(projX(lon),projY(-84)); }
 for (let lat=-80; lat<=80; lat+=10){ gratPath.moveTo(projX(-180),projY(lat)); gratPath.lineTo(projX(180),projY(lat)); }
 
+/* High-detail coastlines, pre-clipped at build time to where the data lives.
+   Fill rings keep the straight clip edges (they must, to close); coastline
+   strokes were rebuilt from interior points only, so those edges never draw. */
+let detFillPath = null, detStrokePath = null;
+if (DATA.bmDetail){
+  detFillPath = new Path2D();
+  for (const ring of DATA.bmDetail.f){
+    detFillPath.moveTo(projX(ring[0]), projY(ring[1]));
+    for (let i=2;i<ring.length;i+=2) detFillPath.lineTo(projX(ring[i]), projY(ring[i+1]));
+    detFillPath.closePath();
+  }
+  detStrokePath = new Path2D();
+  for (const line of DATA.bmDetail.s){
+    detStrokePath.moveTo(projX(line[0]), projY(line[1]));
+    for (let i=2;i<line.length;i+=2) detStrokePath.lineTo(projX(line[i]), projY(line[i+1]));
+  }
+}
+
 const labelCities = CITIES.map((c,i)=>({i, name:c[0], days:c[5]||0, pop:c[3], X:projX(c[2]), Y:projY(c[1])}))
   .filter(c=>c.days>0).sort((a,b)=> b.days-a.days || b.pop-a.pop).slice(0,90);
 
@@ -423,17 +441,49 @@ function computeFit(b, pad){
   const k = Math.min(Math.max(Math.min((cw*(1-pad))/dw, (ch*(1-pad))/dh), 0.02), 1400);
   return { x:normX((b[0]+b[2])/2), y:(b[1]+b[3])/2, k };
 }
+/* van Wijk & Nuij smooth zoom-and-pan: rather than dragging the viewport
+   sideways at full zoom — the thing that makes long moves nauseating — the
+   camera rises just enough to cover the ground, then dives. Same maths as
+   d3.interpolateZoom. Returns a path of length S in "zoom-out units"; the
+   duration should scale with S so every flight feels the same speed. */
+function zoomPath(x0, y0, k0, x1, y1, k1){
+  const rho = 1.35, rho2 = rho*rho;
+  const w0 = cw/k0, w1 = cw/k1;
+  let dx = x1 - x0;
+  while (dx >  W/2) dx -= W;          /* the short way round the world */
+  while (dx < -W/2) dx += W;
+  const dy = y1 - y0, u1 = Math.hypot(dx, dy);
+  if (u1 < 1e-6){
+    const lw = Math.log(w1/w0);
+    const S = Math.abs(lw)/rho;
+    return { S, pos: s => [normX(x1), y1, cw/(w0*Math.exp(Math.sign(lw)*rho*s))] };
+  }
+  const b0 = (w1*w1 - w0*w0 + rho2*rho2*u1*u1) / (2*w0*rho2*u1);
+  const b1 = (w1*w1 - w0*w0 - rho2*rho2*u1*u1) / (2*w1*rho2*u1);
+  const r0 = Math.log(Math.sqrt(b0*b0+1) - b0);
+  const r1 = Math.log(Math.sqrt(b1*b1+1) - b1);
+  const S = (r1 - r0)/rho;
+  return { S, pos: s => {
+    const u = w0/rho2 * (Math.cosh(r0)*Math.tanh(rho*s + r0) - Math.sinh(r0));
+    const w = w0 * Math.cosh(r0)/Math.cosh(rho*s + r0);
+    const f = u/u1;
+    return [normX(x0 + dx*f), y0 + dy*f, cw/w];
+  }};
+}
+const easeInOut = p => .5 - .5*Math.cos(Math.PI*p);
+const flightMs = S => Math.max(650, Math.min(2600, S*260));
+
 let glideRaf = 0;
 function cancelGlide(){ if (glideRaf){ cancelAnimationFrame(glideRaf); glideRaf=0; } }
 function glideTo(t, ms){
   cancelGlide();
-  const x0=view.x, y0=view.y, k0=Math.log(view.k), k1=Math.log(t.k), t0=performance.now();
-  let tx = t.x;                       /* glide the short way round the world */
-  while (tx - x0 >  W/2) tx -= W;
-  while (tx - x0 < -W/2) tx += W;
+  const path = zoomPath(view.x, view.y, view.k, t.x, t.y, t.k);
+  const dur = ms || flightMs(path.S);
+  const t0 = performance.now();
   const step = now => {
-    const p = Math.min(1,(now-t0)/(ms||650)), e = 1-Math.pow(1-p,3);
-    view.x = normX(x0+(tx-x0)*e); view.y = y0+(t.y-y0)*e; view.k = Math.exp(k0+(k1-k0)*e);
+    const p = dur ? Math.min(1, (now-t0)/dur) : 1;
+    const [x, y, k] = path.pos(easeInOut(p)*path.S);
+    view.x = x; view.y = y; view.k = k;
     schedule();
     glideRaf = p<1 ? requestAnimationFrame(step) : 0;
   };
@@ -504,8 +554,11 @@ function render(){
   ctx.fillStyle = ag; ctx.fillRect(0,0,cw,ch);
   drawStars();
 
-  /* Tile the basemap so panning past the antimeridian shows land, not void. */
+  /* Tile the basemap so panning past the antimeridian shows land, not void.
+     Past k≈7 the 1:50m outline turns visibly polygonal, so the clipped 1:10m
+     layer fades in over it and the coarse outline fades down. */
   const halfSpan = cw/2/view.k;
+  const detA = detFillPath ? Math.max(0, Math.min(1, (view.k - 7) / 8)) : 0;
   for (const off of [-W, 0, W]){
     if (off + W < view.x - halfSpan || off > view.x + halfSpan) continue;
     ctx.setTransform(view.k*dpr,0,0,view.k*dpr,
@@ -514,8 +567,16 @@ function render(){
     ctx.fill(landPath);
     ctx.lineJoin = 'round';
     ctx.lineWidth = 1/view.k;
-    ctx.strokeStyle = 'rgba(150,175,255,.17)';
+    ctx.strokeStyle = `rgba(150,175,255,${.17*(1-.8*detA)})`;
     ctx.stroke(landPath);
+    if (detA > 0){
+      /* even-odd, not nonzero: Sutherland–Hodgman leaves doubled edges along
+         the clip boundary on concave coastlines, and under nonzero those turn
+         bays into land. Under even-odd they cancel exactly. */
+      ctx.fill(detFillPath, 'evenodd');
+      ctx.strokeStyle = `rgba(150,175,255,${.2*detA})`;
+      ctx.stroke(detStrokePath);
+    }
     ctx.strokeStyle = 'rgba(150,175,255,.045)';
     ctx.stroke(gratPath);
   }
@@ -1297,12 +1358,40 @@ function pbInit(){
     return { u0: ei===0?0:PB.calCum[c], key:'era'+ei,
              tgt: computeFit([X-s,Y-s,X+s,Y+s], 0.3) };
   });
+  /* Shot list, then two calming passes: a brief trip earns only a wide framing
+     (nothing dizzies like diving to street level for a two-second beat), and
+     when the next trip follows close behind, the camera holds instead of
+     bouncing home and back. */
   PB.tripShots = PB.playAsc.map(ti=>{
     const t = TRIPS[ti];
-    const tgt = tripFitTarget(t, 0.3, 2.6);
-    tgt.k = Math.min(Math.max(tgt.k, fitK*0.9), 55);
+    let tgt;
+    if (t._eu - t._su < 6){
+      let x0 = projX(t.bbox[0]);
+      let x1 = x0 + (projX(t.bbox[2]) - projX(t.bbox[0]));
+      let y0 = projY(t.bbox[3]), y1 = projY(t.bbox[1]);
+      if (t.h){
+        let hx = projX(t.h[1]);
+        while (hx < x0 - W/2) hx += W;
+        while (hx > x1 + W/2) hx -= W;
+        const hy = projY(t.h[0]);
+        x0 = Math.min(x0,hx); x1 = Math.max(x1,hx);
+        y0 = Math.min(y0,hy); y1 = Math.max(y1,hy);
+      }
+      const minSpan = W/360*2.6;
+      if (x1-x0 < minSpan){ const c=(x0+x1)/2; x0=c-minSpan/2; x1=c+minSpan/2; }
+      if (y1-y0 < minSpan){ const c=(y0+y1)/2; y0=c-minSpan/2; y1=c+minSpan/2; }
+      tgt = computeFit([x0,y0,x1,y1], 0.3);
+      tgt.k = Math.min(Math.max(tgt.k, fitK*0.9), 30);
+    } else {
+      tgt = tripFitTarget(t, 0.3, 2.6);
+      tgt.k = Math.min(Math.max(tgt.k, fitK*0.9), 55);
+    }
     return { u0: t._su-1.2, u1: t._eu+1.4, key:'trip'+ti, tgt, far:t.far };
   });
+  for (let i=1;i<PB.tripShots.length;i++){
+    if (PB.tripShots[i].u0 - PB.tripShots[i-1].u1 < 7)
+      PB.tripShots[i-1].u1 = PB.tripShots[i].u0;
+  }
   PB.inited = true;
   return true;
 }
@@ -1374,6 +1463,7 @@ function pbPauseToggle(){
 }
 function pbAfterSeek(){
   PB.activeTrip = -1; PB.blooms = [];
+  PB.shotKey = null; PB.trans = null; PB.forceSnap = true;  /* cut, don't fly */
   PB.fvPtr = 0;
   while (PB.fvPtr < PB.fvDays.length && PB.fvDays[PB.fvPtr].day <= PB.lastUpTo[PB.calIdx]) PB.fvPtr++;
   toastsBox.innerHTML = '';
@@ -1418,7 +1508,8 @@ function pbFrame(ts){
   const dt = Math.min(0.1, Math.max(0, (ts-PB.lastT)/1000));
   PB.lastT = ts;
   TICK.t = ts/1000;
-  if (!PB.paused){
+  const inFlight = PB.follow && PB.trans && PB.trans.freeze;
+  if (!PB.paused && !inFlight){
     PB.units += dt * PB.upS * PB.speed;
     if (PB.units >= PB.total + 2){ pbStop(true); return; }
   }
@@ -1484,26 +1575,24 @@ function pbSync(now){
     }
   }
 }
+/* The camera still moves only between scripted shots, but each move is now a
+   van Wijk arc — rise, cross, dive — and while a long flight is in the air the
+   story clock pauses, so nothing plays to an empty seat. */
 function pbCamera(now){
   const shot = shotAt(PB.units);
   if (shot.key !== PB.shotKey){
     PB.shotKey = shot.key;
-    const dur = PB.justStarted ? 0
-      : shot.key.startsWith('era') ? 2100
-      : (shot.far>1500 ? 2000 : 1450);
-    let tx = shot.tgt.x;                /* cut across the seam, not around it */
-    while (tx - view.x >  W/2) tx -= W;
-    while (tx - view.x < -W/2) tx += W;
-    PB.trans = {x0:view.x, y0:view.y, k0:view.k, tgt:shot.tgt, tx, t0:now, dur};
+    const path = zoomPath(view.x, view.y, view.k, shot.tgt.x, shot.tgt.y, shot.tgt.k);
+    const dur = (PB.justStarted || PB.forceSnap) ? 0 : flightMs(path.S);
+    PB.forceSnap = false;
+    PB.trans = { path, t0: now, dur, freeze: dur > 1000 };
     PB.justStarted = false;
   }
   if (PB.trans){
     const tr = PB.trans;
     const p = tr.dur ? Math.min(1,(now-tr.t0)/tr.dur) : 1;
-    const e = p<.5 ? 4*p*p*p : 1-Math.pow(-2*p+2,3)/2;
-    view.x = normX(tr.x0 + (tr.tx-tr.x0)*e);
-    view.y = tr.y0 + (tr.tgt.y-tr.y0)*e;
-    view.k = Math.exp(Math.log(tr.k0) + (Math.log(tr.tgt.k)-Math.log(tr.k0))*e);
+    const [x, y, k] = tr.path.pos(easeInOut(p)*tr.path.S);
+    view.x = x; view.y = y; view.k = k;
     if (p>=1) PB.trans = null;
   }
 }

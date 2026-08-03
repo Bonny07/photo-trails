@@ -9,11 +9,18 @@ mkdir -p assets/fonts
 say() { printf '\033[2m%s\033[0m\n' "$*"; }
 get() { curl -fsSL --retry 3 --retry-delay 2 -o "$1" "$2"; }
 
-# --- Basemap: Natural Earth 1:50m country borders (public domain) -----------
+# --- Basemap: Natural Earth country borders (public domain) -----------------
+# 1:50m is the world-level layer; 1:10m supplies detailed coastlines that the
+# build clips to the regions your photos actually cover.
 if [ ! -s assets/ne_50m_countries.geojson ]; then
   say "· Natural Earth 1:50m borders (2.9 MB)"
   get assets/ne_50m_countries.geojson \
     "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
+fi
+if [ ! -s assets/ne_10m_countries.geojson ]; then
+  say "· Natural Earth 1:10m borders (13 MB)"
+  get assets/ne_10m_countries.geojson \
+    "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_0_countries.geojson"
 fi
 
 # --- Place names: GeoNames cities5000 + country table (CC BY 4.0) -----------

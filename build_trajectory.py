@@ -295,6 +295,138 @@ def load_basemap(tol=0.01):
     return rings
 
 
+def data_boxes(points, pad=2.0):
+    """Rectangles (lon0, lat0, lon1, lat1) covering everywhere the photos are:
+    occupied 1-degree cells, padded, then merged while any two overlap."""
+    cells = {(math.floor(lon), math.floor(lat)) for _t, _o, lat, lon in points}
+    boxes = [[x - pad, y - pad, x + 1 + pad, y + 1 + pad] for x, y in cells]
+    merged = True
+    while merged:
+        merged = False
+        out = []
+        for b in boxes:
+            hit = None
+            for o in out:
+                if not (b[2] < o[0] or b[0] > o[2] or b[3] < o[1] or b[1] > o[3]):
+                    hit = o
+                    break
+            if hit:
+                hit[0] = min(hit[0], b[0]); hit[1] = min(hit[1], b[1])
+                hit[2] = max(hit[2], b[2]); hit[3] = max(hit[3], b[3])
+                merged = True
+            else:
+                out.append(b)
+        boxes = out
+    return boxes
+
+
+def _clip_ring_box(ring, x0, y0, x1, y1):
+    """Sutherland–Hodgman against an axis-aligned box. The box is convex, so
+    the result is a single closed ring (possibly empty)."""
+    def pass_(pts, inside, cross):
+        out = []
+        for i in range(len(pts)):
+            a, b = pts[i - 1], pts[i]
+            ia, ib = inside(a), inside(b)
+            if ib:
+                if not ia:
+                    out.append(cross(a, b))
+                out.append(b)
+            elif ia:
+                out.append(cross(a, b))
+        return out
+
+    def x_at(a, b, x):
+        return (x, a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]))
+
+    def y_at(a, b, y):
+        return (a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]), y)
+
+    p = ring
+    for inside, cross in (
+        (lambda q: q[0] >= x0, lambda a, b: x_at(a, b, x0)),
+        (lambda q: q[0] <= x1, lambda a, b: x_at(a, b, x1)),
+        (lambda q: q[1] >= y0, lambda a, b: y_at(a, b, y0)),
+        (lambda q: q[1] <= y1, lambda a, b: y_at(a, b, y1)),
+    ):
+        if not p:
+            return []
+        p = pass_(p, inside, cross)
+    return p
+
+
+def load_basemap_detail(boxes, tol=0.002, verbose=True):
+    """1:10m coastlines clipped to the data's neighbourhood.
+
+    Returns {"f": fill rings, "s": stroke polylines} or None. Fills include the
+    straight edges the clip introduces (they must, to stay closed for filling);
+    strokes are rebuilt from points strictly inside the box so those synthetic
+    edges are never drawn as coastline.
+    """
+    path = os.path.join(ASSETS, "ne_10m_countries.geojson")
+    if not os.path.exists(path):
+        if verbose:
+            print("  ! no 1:10m basemap ({}); zoomed-in coastlines stay coarse.\n"
+                  "    Run ./fetch-assets.sh to add it.".format(path),
+                  file=sys.stderr)
+        return None
+    area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes)
+    for cap, mult in ((30000, 4.0), (12000, 2.0)):
+        if area > cap:
+            tol *= mult
+            if verbose:
+                print("      detail region is large ({:.0f} sq deg); "
+                      "coarsening detail to {:.4f} deg".format(area, tol))
+            break
+
+    with open(path, "r", encoding="utf-8") as f:
+        fc = json.load(f)
+    eps = 1e-4
+    fills, strokes = [], []
+    for feat in fc["features"]:
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type")
+        polys = ([geom["coordinates"]] if gtype == "Polygon"
+                 else geom["coordinates"] if gtype == "MultiPolygon" else [])
+        for poly in polys:
+            if not poly:
+                continue
+            ext = [(float(x), float(y)) for x, y in poly[0]]
+            rx0 = min(p[0] for p in ext); rx1 = max(p[0] for p in ext)
+            ry0 = min(p[1] for p in ext); ry1 = max(p[1] for p in ext)
+            for bx0, by0, bx1, by1 in boxes:
+                if rx1 < bx0 or rx0 > bx1 or ry1 < by0 or ry0 > by1:
+                    continue
+                clipped = _clip_ring_box(ext, bx0, by0, bx1, by1)
+                if len(clipped) < 4:
+                    continue
+                simp = _simplify(clipped, tol)
+                if len(simp) < 4:
+                    continue
+                xs = [p[0] for p in simp]; ys = [p[1] for p in simp]
+                if (max(xs) - min(xs)) + (max(ys) - min(ys)) < 0.015:
+                    continue
+                flat = []
+                for x, y in simp:
+                    flat.append(round(x, 3)); flat.append(round(y, 3))
+                fills.append(flat)
+                run = []
+                for x, y in simp + simp[:1]:      # close the loop for strokes
+                    if (bx0 + eps < x < bx1 - eps) and (by0 + eps < y < by1 - eps):
+                        run.append((x, y))
+                    else:
+                        if len(run) > 1:
+                            strokes.append([round(v, 3) for p in run for v in p])
+                        run = []
+                if len(run) > 1:
+                    strokes.append([round(v, 3) for p in run for v in p])
+    if verbose:
+        npts = sum(len(r) for r in fills) // 2
+        print("      detail basemap: {} rings, {} coast lines, {} pts"
+              .format(len(fills), len(strokes), npts))
+    return {"f": fills, "s": strokes}
+
+
 # ---------------------------------------------------------------- geonames
 
 class CityIndex:
@@ -1496,6 +1628,9 @@ def main():
                    exclude={s.strip() for s in args.exclude.split(",") if s.strip()})
     data["stats"]["total"] = total
     data["basemap"] = basemap
+    detail = load_basemap_detail(data_boxes(points))
+    if detail:
+        data["bmDetail"] = detail
     data["demo"] = 1 if args.demo else 0
     data["i18n"] = I18N[args.lang]
     data["lang"] = args.lang

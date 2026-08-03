@@ -106,9 +106,10 @@ glow. That is what actually looks good printed.
   and the playback overlays are sized for a desktop viewport.
 - **Incremental cache** keyed on path, mtime and size, plus a pre-simplified
   basemap, so re-runs are instant rather than re-parsing everything.
-- **Clip the basemap to the data.** Everyone currently ships the whole world's
-  coastlines regardless of where they have been; it is the largest part of the
-  payload.
+- ~~**Clip the basemap to the data.**~~ Done, inverted: the world-level 1:50m
+  layer still ships whole (context when zoomed out costs little), and a 1:10m
+  layer clipped to where the photos actually are fades in past city zoom, so
+  coastlines stop being polygonal exactly where you look at them closely.
 - **Imperial units** and localised date formats.
 - **A `--report` diagnostic mode** printing intermediate decisions, so users can
   debug their own data before opening an issue.
