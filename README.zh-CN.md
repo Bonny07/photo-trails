@@ -15,7 +15,7 @@
 ```bash
 git clone https://github.com/Bonny07/photo-trails.git
 cd photo-trails
-./fetch-assets.sh                   # 底图、地名、字体（约 20 MB，只需一次）
+./fetch-assets.sh                   # 底图、地名、字体（约 35 MB，只需一次）
 
 python3 build_trajectory.py --demo  # 先用合成数据试试
 open out/demo_trajectory.html
@@ -56,6 +56,9 @@ python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos 导�
 - **时期配色** —— 每个常驻地一种颜色，在地图、旅行列表、时间线上贯通，
   一眼能看出哪些旅行属于人生的哪一章。
 - **时间线** —— 一年一行的日历，点任意一天跳过去。
+- **会变清晰的海岸线** —— 全球用 1:50m，另有一层 1:10m 在构建时裁剪到你照片
+  覆盖的邻域，放大过城市级时淡入。地图还能横向环绕，所以生活横跨日期变更线
+  的人也能正常取景，不会被撑成整个地球。
 
 ### 放映模式
 
@@ -64,7 +67,8 @@ python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos 导�
 | 行为 | 说明 |
 |---|---|
 | 按重要性变速 | 旅行日慢放，首访新城市停留更久，搬家是一个长停顿；在家的日子越连续过得越快，没照片的空窗几乎跳过。×1 全程约 165 秒。 |
-| 镜头脚本制 | 每个常驻地、每次旅行各有一个固定机位，只在机位之间缓动一次，绝不逐帧追着数据跑。 |
+| 镜头脚本制 | 每个常驻地、每次旅行各有一个固定机位，绝不逐帧追着数据跑。机位之间走 [van Wijk–Nuij](https://www.win.tue.nl/~vanwijk/zoompan.pdf) 路径——拉高、平移、俯冲——而不是满倍率横拖；短途旅行只给广角框，不俯冲到街区级。 |
+| 时钟不抢戏 | 长距离飞行途中剧情时钟暂停，不会演给空座位看。连着的两趟旅行之间镜头原地保持，不回家再弹出去。 |
 | 事件提示 | 第一次到某座城市时扩散一圈光环，一城一生只触发一次。 |
 
 空格播放/暂停，`Esc` 退出，点时间线可 seek，×1 / ×2 / ×4 / ×½ 变速，
@@ -96,6 +100,7 @@ python3 build_trajectory.py --takeout ~/Downloads/Takeout   # Google Photos 导�
 | `--resident-days` | `45` | 待满多少天算常驻地 |
 | `--away-km` | `60` | 离家多远算在旅行 |
 | `--seg-km` | `8` | 一天内跳变多远算新的停留段 |
+| `--place-km` | `8` | 两天的位置多近算同一个地方 |
 | `--exclude` | — | 逗号分隔的旅行开始日，按噪声排除 |
 
 ## 隐私

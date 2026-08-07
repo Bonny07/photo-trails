@@ -5,10 +5,12 @@ works, none of which are redistributed in this repository — `fetch-assets.sh`
 downloads them at build time. **Pages you generate do embed the fonts**, so the
 SIL OFL notices below travel with any page you share.
 
-## Natural Earth — 1:50m Admin 0 countries
+## Natural Earth — Admin 0 countries, 1:50m and 1:10m
 
 Public domain. No permission or attribution is required, though it is
-appreciated and this project provides it in the page footer.
+appreciated and this project provides it in the page footer. The 1:50m set is
+the world-level layer; the 1:10m set supplies the detailed coastlines that the
+build clips down to the regions your photos cover.
 
 - Source: <https://www.naturalearthdata.com/>
 - Vector distribution: <https://github.com/nvkelso/natural-earth-vector>

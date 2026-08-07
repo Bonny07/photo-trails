@@ -18,7 +18,7 @@ in Lisbon, then Berlin.)*
 ```bash
 git clone https://github.com/Bonny07/photo-trails.git
 cd photo-trails
-./fetch-assets.sh                   # basemap, place names, fonts (~20 MB, once)
+./fetch-assets.sh                   # basemaps, place names, fonts (~35 MB, once)
 
 python3 build_trajectory.py --demo  # try it on synthetic data first
 open out/demo_trajectory.html
@@ -66,6 +66,10 @@ coordinates and a UTC timestamp.
   map, the trip list and the timeline, so you can see at a glance which trips
   belong to which chapter of your life.
 - **Timeline** — a year-per-row calendar; click any day to jump to it.
+- **Coastlines that sharpen** — the world ships at 1:50m, and a 1:10m layer,
+  clipped at build time to the neighbourhood of your photos, fades in as you
+  zoom past city level. The map also tiles horizontally, so a life lived across
+  the antimeridian frames properly instead of spanning the planet.
 
 ### Playback
 
@@ -74,7 +78,8 @@ Hit **Play** for a directed replay rather than a flat scrub:
 | Behaviour | Detail |
 |---|---|
 | Variable pace | Travel days linger, first visits linger longer, a move to a new city is a long beat, ordinary days at home compress the longer the run lasts, and gaps with no photos are skipped. One pass is ~165 s at ×1. |
-| Scripted camera | The camera holds a fixed framing per home base and per trip, easing once between shots. It never chases the data frame-by-frame. |
+| Scripted camera | Fixed framing per home base and per trip, never chasing the data frame-by-frame. Moves between shots fly a [van Wijk–Nuij](https://www.win.tue.nl/~vanwijk/zoompan.pdf) arc — rise, cross, dive — rather than dragging sideways at full zoom, and a brief trip gets a wide framing instead of a street-level plunge. |
+| Steady clock | While a long flight is in the air the story clock pauses, so nothing plays to an empty seat. Consecutive trips hold the camera rather than bouncing home and back. |
 | Event cues | A ring blooms the first time you ever reach a city, once per city for the whole run. |
 
 Space toggles play/pause, `Esc` exits, the timeline seeks, ×1 / ×2 / ×4 / ×½
@@ -109,6 +114,7 @@ Photo GPS is messy, so the analysis pushes back rather than drawing whatever it'
 | `--resident-days` | `45` | Days at a place before it counts as a home base |
 | `--away-km` | `60` | Distance from home that counts as travelling |
 | `--seg-km` | `8` | Jump within a day that starts a new stay segment |
+| `--place-km` | `8` | How close two days must be to count as the same place |
 | `--exclude` | — | Comma-separated trip start dates to drop as noise |
 
 ## Privacy
